@@ -1,0 +1,8 @@
+{
+  "version": "1.0.3800.47",
+  "source": "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47/License",
+  "method": "HTML license-file-contents extracted and HTML entities decoded; CRLF normalized to LF",
+  "file": "webview2-sdk-1.0.3800.47-LICENSE.txt",
+  "bytes": 1487,
+  "sha256": "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55"
+}

@@ -1,0 +1,105 @@
+import {mkdir,writeFile} from 'node:fs/promises';
+import {setTimeout as delay} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { verifyNativeReport } from './verify-native-report.mjs';
+const root=fileURLToPath(new URL('../',import.meta.url));
+const artifacts=path.join(root,'artifacts/native-smoke',String(Date.now()));
+process.env.MIRRORLOAD_NATIVE_ARTIFACTS=path.relative(root,artifacts);
+const {launch,until}=await import('./native-driver.mjs');
+await mkdir(artifacts,{recursive:true});
+let app;
+let trafficEvidence;
+try {
+  app = await launch();
+  const hardware = await app.evaluate("window.__TAURI_INTERNALS__.invoke('hardware_info')");
+  assert.ok(hardware.totalMemory > 0 && hardware.availableMemory <= hardware.totalMemory);
+  assert.ok(hardware.applicationMemory > 0 && hardware.logicalProcessors > 0);
+  await app.evaluate("document.querySelector('nav button').focus()");
+  await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+  await app.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+  assert.ok(await app.evaluate("document.activeElement.textContent.startsWith('New Test')"));
+  await app.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r' });
+  await app.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+  await until(() => app.evaluate("document.querySelector('h1').textContent==='New Test' && document.activeElement.tagName==='H1'"), 'Keyboard navigation and focus');
+  for (const section of ['New Test', 'Master Browser', 'Live Sessions', 'Performance', 'Reports', 'Settings', 'Dashboard']) {
+    await app.evaluate(`Array.from(document.querySelectorAll('nav button')).find(b=>b.textContent.startsWith(${JSON.stringify(section)})).click()`);
+    await until(() => app.evaluate(`document.querySelector('h1').textContent === ${JSON.stringify(section)}`), `Navigation ${section}`);
+  }
+  const settings = await app.evaluate("window.__TAURI_INTERNALS__.invoke('load_settings')");
+  settings.profile = 'custom'; settings.budgets.custom.cpuPercent = settings.budgets.custom.cpuPercent === 60 ? 61 : 60; settings.budgets.custom.reserveMiB = 512; settings.appearance = 'light';
+  await app.evaluate("Array.from(document.querySelectorAll('nav button')).find(b=>b.textContent.startsWith('Settings')).click()");
+  await until(() => app.evaluate("!!document.querySelector('input[value=custom]')"), 'Settings form');
+  await app.evaluate("document.querySelector('input[value=custom]').click()");
+  await until(() => app.evaluate("document.querySelector('input[value=custom]').checked"), 'Custom profile selection');
+  await app.evaluate(`(() => { const input = document.querySelector('input[value=custom]').closest('form').querySelector('input[type=number]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${settings.budgets.custom.cpuPercent}); input.dispatchEvent(new Event('input',{bubbles:true})); const select = document.querySelector('input[value=custom]').closest('form').querySelector('select'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(select,'light'); select.dispatchEvent(new Event('change',{bubbles:true})); })()`);
+  await app.evaluate("(() => { const input=document.querySelector('input[value=custom]').closest('form').querySelectorAll('input[type=number]')[2];Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,512);input.dispatchEvent(new Event('input',{bubbles:true}));})()");
+  await app.evaluate("document.querySelector('input[value=custom]').closest('form').requestSubmit()");
+  await until(() => app.evaluate("document.body.innerText.includes('Settings saved on this device.')"), 'Native settings save');
+  assert.deepEqual(await app.evaluate("window.__TAURI_INTERNALS__.invoke('load_settings')"), settings);
+  await app.evaluate("Array.from(document.querySelectorAll('nav button')).find(b=>b.textContent.startsWith('Dashboard')).click()");
+  await until(() => app.evaluate("document.querySelector('h1').textContent==='Dashboard'"), 'Dashboard screenshot');
+  await app.evaluate("document.documentElement.dataset.theme='light'");
+  await writeFile(path.join(artifacts, 'dashboard-light.png'), Buffer.from((await app.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await app.evaluate("Array.from(document.querySelectorAll('nav button')).find(b=>b.textContent.startsWith('Settings')).click()");
+  await until(() => app.evaluate("document.querySelector('h1').textContent==='Settings'"), 'Settings screenshot');
+  await app.evaluate("document.documentElement.dataset.theme='dark'");
+  await writeFile(path.join(artifacts, 'settings-dark.png'), Buffer.from((await app.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await app.send('Emulation.setDeviceMetricsOverride', { width: 600, height: 700, deviceScaleFactor: 1, mobile: false });
+  assert.ok(await app.evaluate('document.documentElement.scrollWidth <= window.innerWidth'));
+  await writeFile(path.join(artifacts, 'settings-narrow.png'), Buffer.from((await app.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await app.send('Emulation.clearDeviceMetricsOverride');
+  await app.evaluate("(() => {const invoke=window.__TAURI_INTERNALS__.invoke;window.__testCommands=[];window.__TAURI_INTERNALS__.invoke=(command,args,...rest)=>{const entry=command==='test_command'?{operation:args.operation,state:'pending'}:null;if(entry)window.__testCommands.push(entry);return invoke(command,args,...rest).then(value=>{if(entry)entry.state='resolved';return value;},error=>{if(entry){entry.state='rejected';entry.error=String(error)}throw error;});};})()");
+  await app.evaluate("Array.from(document.querySelectorAll('nav button')).find(b=>b.textContent.startsWith('New Test')).click()");
+  await until(() => app.evaluate("Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='Use local fixture')"), 'Independent test form');
+  await app.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Use local fixture').click()");
+  await until(() => app.evaluate("document.querySelector('input[name=target]')?.value.startsWith('http://127.0.0.1:')"), 'Owned fixture authorization');
+  const fixtureURL = await app.evaluate("document.querySelector('input[name=target]').value");
+  // Constrain this native integration test to ten short sessions.
+  await app.evaluate("(() => { for (const [name,value] of Object.entries({users:10,durationSeconds:15,paceMinMs:10,paceMaxMs:20,maxRps:50,maxNavigations:8})) { const input=document.querySelector('input[name='+name+']');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true})); } })()");
+  await app.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Start test').click()");
+  await until(() => app.evaluate("document.querySelector('[data-testid=run-state]')?.textContent==='completed'"), 'Ten independent users complete', 30000);
+  const result = await app.evaluate("window.__TAURI_INTERNALS__.invoke('test_command',{operation:'results',payload:{offset:0}})");
+  const observed = await app.evaluate("window.__TAURI_INTERNALS__.invoke('test_command',{operation:'fixture-stats',payload:{}})");
+  assert.equal(result.configured,10); assert.equal(result.started,10); assert.equal(result.completed,10);
+  assert.equal(result.metrics.total,observed.requests); assert.equal(result.metrics.success,observed.requests);
+  await verifyNativeReport(app,result,'independent',artifacts);
+  assert.equal(observed.isolationErrors,0); assert.equal(Object.keys(observed.sessions).length,10);
+  const isolated = new Set(observed.log.filter(e=>e.cookie===e.session && e.cookie).map(e=>e.session));
+  assert.equal(isolated.size,10); assert.ok(Object.keys(observed.paths).length>=4);
+  await app.evaluate("Array.from(document.querySelectorAll('nav button')).find(b=>b.textContent.startsWith('Live Sessions')).click()");
+  await until(() => app.evaluate("document.querySelectorAll('tbody tr').length===10"), 'Session overview');
+  await writeFile(path.join(artifacts, 'independent-sessions.png'), Buffer.from((await app.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await app.evaluate("Array.from(document.querySelectorAll('nav button')).find(b=>b.textContent.startsWith('New Test')).click()");
+  await app.evaluate("(() => {const input=document.querySelector('input[name=maxNavigations]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,100);input.dispatchEvent(new Event('input',{bubbles:true}));})()");
+  await app.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Start test').click()");
+  await until(() => app.evaluate("document.querySelector('[data-testid=run-state]')?.textContent==='running'"), 'Second run starts');
+  await app.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Stop test').click()");
+  await until(() => app.evaluate("document.querySelector('[data-testid=run-state]')?.textContent==='cancelled'"), 'Emergency stop');
+  const stopped = await app.evaluate("window.__TAURI_INTERNALS__.invoke('test_command',{operation:'fixture-stats',payload:{}})");
+  await delay(500);
+  const quiet = await app.evaluate("window.__TAURI_INTERNALS__.invoke('test_command',{operation:'fixture-stats',payload:{}})");
+  assert.equal(stopped.requests,quiet.requests);
+  trafficEvidence={configured:result.configured,started:result.started,peakActive:result.peakActive,requests:observed.requests,isolatedCookieSessions:isolated.size,paths:Object.keys(observed.paths),elapsedMs:result.elapsedMs,metrics:result.metrics,stopQuiescent:true};
+  await app.send('Emulation.setDeviceMetricsOverride',{width:600,height:700,deviceScaleFactor:1,mobile:false});
+  assert.ok(await app.evaluate('document.documentElement.scrollWidth <= window.innerWidth'));
+  await writeFile(path.join(artifacts, 'independent-narrow.png'), Buffer.from((await app.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  // Close while a third test is running to prove host-owned cancellation and fixture cleanup.
+  await app.evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Start test').click()");
+  await until(() => app.evaluate("document.querySelector('[data-testid=run-state]')?.textContent==='running'"), 'Run before application shutdown');
+  await app.close(); app = null;
+  await assert.rejects(fetch(fixtureURL,{signal:AbortSignal.timeout(1000)}));
+  app = await launch();
+  const persisted = await app.evaluate("window.__TAURI_INTERNALS__.invoke('load_settings')");
+  assert.deepEqual(persisted, settings);
+  await app.close(); app = null;
+  await writeFile(path.join(artifacts, 'result.json'), JSON.stringify({ status: 'passed', hardware, trafficEvidence, checks: ['native startup', 'real coordinator communication', 'navigation', 'keyboard navigation and focus', '600px layout', 'hardware', 'settings form save and persistence across restart', 'ten real independent users', 'cookie isolation and navigation', 'request counter reconciliation', 'emergency stop', 'shutdown during execution'], testedAt: new Date().toISOString() }, null, 2));
+  console.log('PASS: native WebView2 startup, seven sections, real hardware, authenticated coordinator, settings across restart, and graceful shutdown.');
+} catch (error) {
+  if (app) {
+    const state = await app.evaluate("({heading:document.querySelector('h1')?.textContent, focused:document.activeElement?.outerHTML, text:document.body.innerText,commands:window.__testCommands})").catch(() => null);
+    await writeFile(path.join(artifacts, 'failure.json'), JSON.stringify({ error: error.message, state, logs: app.logs() }, null, 2));
+  }
+  throw error;
+} finally { if (app) app.child.kill(); }

@@ -1,0 +1,27 @@
+# Local credentials and runtime data
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.log
+/artifacts/
+/reports/
+/browser-profiles/
+
+# Build and tool output
+node_modules/
+target/
+dist/
+coverage/
+playwright-report/
+test-results/
+apps/desktop/src-tauri/binaries/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/release-workers/
+.DS_Store
+Thumbs.db
